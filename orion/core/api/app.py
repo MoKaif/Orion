@@ -8,10 +8,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -204,7 +205,17 @@ async def reviews():
 
 @app.post("/reviews/{review_id}")
 async def resolve_review(review_id: int, body: ReviewAction):
-    return world_model.resolve_review(review_id, body.action, body.payload)
+    try:
+        result = await asyncio.to_thread(world_model.resolve_review, review_id, body.action, body.payload)
+    except (ValueError, KeyError, TypeError, sqlite3.IntegrityError, sqlite3.ProgrammingError) as exc:
+        raise HTTPException(422, f"Review could not be applied: {exc}")
+    except sqlite3.OperationalError:
+        log.exception("World Model review %s storage failure", review_id)
+        raise HTTPException(503, "Review could not be saved. It remains pending; please retry.")
+    if result.get("error"):
+        status = {"not_found": 404, "already_resolved": 409}.get(result.get("code"), 422)
+        raise HTTPException(status, result["error"])
+    return result
 
 
 # -- knowledge ingestion --------------------------------------------------
@@ -437,7 +448,7 @@ async def ui_reviews(request: Request):
 @app.post("/ui/reviews/{review_id}", response_class=HTMLResponse)
 async def ui_resolve_review(review_id: int, request: Request):
     form = await request.form()
-    world_model.resolve_review(review_id, form.get("action", "reject"))
+    await resolve_review(review_id, ReviewAction(action=form.get("action", "reject")))
     return _fragment("fragments/reviews.html", request, reviews=_inbox_items())
 
 

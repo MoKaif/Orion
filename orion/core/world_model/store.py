@@ -7,6 +7,7 @@ Entity/relationship *types* are free-text so plugins extend the model without mi
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -16,6 +17,8 @@ from typing import Any
 from orion.core.config import config
 from .schema import SCHEMA
 from .vectors import BUSY_TIMEOUT_MS, vectors
+
+log = logging.getLogger("orion.world_model")
 
 
 class WorldModel:
@@ -227,29 +230,41 @@ class WorldModel:
 
     def resolve_review(self, review_id: int, action: str,
                        edited_payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Accept / edit / reject a queued item. Accept/edit commits it to the world model."""
+        """Commit the decision and its effects together; retries cannot apply it twice."""
+        if action not in {"accept", "edit", "reject"}:
+            return {"error": "action must be accept, edit, or reject", "code": "invalid_action"}
+        if action == "edit" and edited_payload is None:
+            return {"error": "edit requires a payload", "code": "invalid_action"}
         effect: dict[str, Any] | None = None
+        embeddings: list[tuple[str, str]] = []
+        orphaned: list[str] = []
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM review_inbox WHERE id=?", (review_id,)).fetchone()
             if not row:
-                return {"error": "not found"}
-            payload = edited_payload or json.loads(row["payload"])
-            item_type = row["item_type"]
+                return {"error": "review not found", "code": "not_found"}
             new_status = "accepted" if action in ("accept", "edit") else "rejected"
+            if row["status"] != "pending":
+                if row["status"] == new_status and edited_payload is None:
+                    return {"outcome": new_status, "review_id": review_id, "already_resolved": True}
+                return {"error": f"review is already {row['status']}", "code": "already_resolved"}
+            payload = edited_payload if edited_payload is not None else json.loads(row["payload"])
+            item_type = row["item_type"]
+            if new_status == "accepted":
+                if item_type == "knowledge":
+                    self._persist_knowledge(conn, payload, "accepted", embeddings)
+                elif item_type == "relationship":
+                    conn.execute("INSERT INTO relationships(src_id,dst_id,type,confidence,status,source) "
+                                 "VALUES(?,?,?,?,'accepted',?)", (payload["src_id"], payload["dst_id"],
+                                 payload["type"], payload.get("confidence", 1.0), payload.get("source")))
+                elif item_type == "duplicate":
+                    effect = self._apply_duplicate_plan(conn, payload, orphaned)
+                elif item_type != "discovery":
+                    raise ValueError(f"unsupported review type: {item_type}")
             conn.execute("UPDATE review_inbox SET status=?, payload=? WHERE id=?",
                          (new_status, json.dumps(payload), review_id))
-
-        # committed outside the first transaction: these helpers open their own connections
-        if new_status == "accepted":
-            if item_type == "knowledge":
-                self._commit_knowledge(payload, status="accepted")
-            elif item_type == "relationship":
-                self.add_relationship(payload["src_id"], payload["dst_id"], payload["type"],
-                                      payload.get("confidence", 1.0))
-            elif item_type == "duplicate":
-                # recomputed here rather than trusted from the client: the card showed a plan,
-                # accepting performs exactly that plan against the current state of the model.
-                effect = self.apply_duplicate_plan(payload)
+        # Embeddings are optional derived state; never hold the write transaction during inference.
+        self._update_review_vectors(embeddings, orphaned)
         out: dict[str, Any] = {"outcome": new_status, "review_id": review_id}
         if effect is not None:
             out["effect"] = effect
@@ -270,8 +285,12 @@ class WorldModel:
             and the others are removed.
           * ``gone``    — the entities no longer exist, so the notice is obsolete.
         """
-        ids = [int(i) for i in payload.get("entity_ids", [])]
-        sides = [s for s in (self._duplicate_side(i) for i in ids) if s]
+        with self._connect() as conn:
+            return self._duplicate_plan(conn, payload)
+
+    def _duplicate_plan(self, conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+        ids = list(dict.fromkeys(int(i) for i in payload.get("entity_ids", [])))
+        sides = [s for s in (self._duplicate_side(conn, i) for i in ids) if s]
         if len(sides) < 2:
             return {"action": "gone", "keep": None, "drop": [],
                     "effect": "These entities are already gone — accepting just clears the notice."}
@@ -297,15 +316,14 @@ class WorldModel:
                        f"{len(drop)} cop{'y' if len(drop) == 1 else 'ies'}. Nothing is lost."),
         }
 
-    def _duplicate_side(self, entity_id: int) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT id, type, name, canonical_key, source, created_at FROM entities WHERE id=?",
-                (entity_id,)).fetchone()
-            if not row:
-                return None
-            n = conn.execute("SELECT COUNT(*) c FROM knowledge WHERE entity_id=?",
-                             (entity_id,)).fetchone()["c"]
+    def _duplicate_side(self, conn: sqlite3.Connection, entity_id: int) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT id, type, name, canonical_key, source, created_at FROM entities WHERE id=?",
+            (entity_id,)).fetchone()
+        if not row:
+            return None
+        n = conn.execute("SELECT COUNT(*) c FROM knowledge WHERE entity_id=?",
+                         (entity_id,)).fetchone()["c"]
         side = dict(row)
         path = (side.get("source") or side.get("canonical_key") or "").lower()
         side["knowledge"] = n
@@ -314,20 +332,29 @@ class WorldModel:
 
     def apply_duplicate_plan(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Execute the plan ``duplicate_plan`` describes. Returns what actually happened."""
-        plan = self.duplicate_plan(payload)
+        orphaned: list[str] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            result = self._apply_duplicate_plan(conn, payload, orphaned)
+        self._update_review_vectors([], orphaned)
+        return result
+
+    def _apply_duplicate_plan(self, conn: sqlite3.Connection, payload: dict[str, Any],
+                              orphaned: list[str]) -> dict[str, Any]:
+        plan = self._duplicate_plan(conn, payload)
         if plan["action"] == "gone":
             return {"action": "gone", "removed": 0, "moved": 0}
         keep_id = plan["keep"]["id"]
         moved = removed = 0
         for side in plan["drop"]:
             if plan["action"] == "merge":
-                moved += self.merge_entities(keep_id, side["id"])
+                moved += self._merge_entities(conn, keep_id, side["id"], orphaned)
             else:
-                self.discard_entity(side["id"])
+                self._discard_entity(conn, side["id"], orphaned)
             removed += 1
-        self.add_event("duplicate_resolved",
-                       {"action": plan["action"], "keep": keep_id,
-                        "removed": [s["id"] for s in plan["drop"]], "moved": moved})
+        conn.execute("INSERT INTO events(type,payload) VALUES('duplicate_resolved',?)",
+                     (json.dumps({"action": plan["action"], "keep": keep_id,
+                                  "removed": [s["id"] for s in plan["drop"]], "moved": moved}),))
         return {"action": plan["action"], "keep": keep_id, "removed": removed, "moved": moved}
 
     def merge_entities(self, keep_id: int, drop_id: int) -> int:
@@ -336,48 +363,109 @@ class WorldModel:
         Knowledge that would collide with a row ``keep`` already has is dropped rather than
         duplicated (its vector goes too). Returns the number of knowledge rows carried over.
         """
-        if keep_id == drop_id:
-            return 0
         orphaned: list[str] = []
         with self._connect() as conn:
-            rows = conn.execute("SELECT id, key, value FROM knowledge WHERE entity_id=?",
-                                (drop_id,)).fetchall()
-            moved = 0
-            for r in rows:
-                clash = conn.execute(
-                    "SELECT id FROM knowledge WHERE entity_id=? AND key=? AND value=?",
-                    (keep_id, r["key"], r["value"])).fetchone()
-                if clash:
-                    conn.execute("DELETE FROM knowledge WHERE id=?", (r["id"],))
-                    orphaned.append(f"k:{r['id']}")
-                else:
-                    conn.execute("UPDATE knowledge SET entity_id=? WHERE id=?", (keep_id, r["id"]))
-                    moved += 1
-            conn.execute("UPDATE relationships SET src_id=? WHERE src_id=?", (keep_id, drop_id))
-            conn.execute("UPDATE relationships SET dst_id=? WHERE dst_id=?", (keep_id, drop_id))
-            conn.execute("UPDATE events SET entity_id=? WHERE entity_id=?", (keep_id, drop_id))
-            conn.execute("DELETE FROM relationships WHERE src_id=dst_id")
-            conn.execute("DELETE FROM entities WHERE id=?", (drop_id,))
-        vectors.remove(orphaned + [f"e:{drop_id}"])
+            conn.execute("BEGIN IMMEDIATE")
+            moved = self._merge_entities(conn, keep_id, drop_id, orphaned)
+        self._update_review_vectors([], orphaned)
+        return moved
+
+    def _merge_entities(self, conn: sqlite3.Connection, keep_id: int, drop_id: int,
+                        orphaned: list[str]) -> int:
+        if keep_id == drop_id:
+            return 0
+        rows = conn.execute("SELECT id, key, value FROM knowledge WHERE entity_id=?",
+                            (drop_id,)).fetchall()
+        moved = 0
+        for row in rows:
+            clash = conn.execute(
+                "SELECT id FROM knowledge WHERE entity_id=? AND key=? AND value=?",
+                (keep_id, row["key"], row["value"])).fetchone()
+            if clash:
+                conn.execute("DELETE FROM knowledge WHERE id=?", (row["id"],))
+                orphaned.append(f"k:{row['id']}")
+            else:
+                conn.execute("UPDATE knowledge SET entity_id=? WHERE id=?", (keep_id, row["id"]))
+                moved += 1
+        conn.execute("UPDATE relationships SET src_id=? WHERE src_id=?", (keep_id, drop_id))
+        conn.execute("UPDATE relationships SET dst_id=? WHERE dst_id=?", (keep_id, drop_id))
+        conn.execute("UPDATE events SET entity_id=? WHERE entity_id=?", (keep_id, drop_id))
+        conn.execute("DELETE FROM relationships WHERE src_id=dst_id")
+        conn.execute("DELETE FROM entities WHERE id=?", (drop_id,))
+        orphaned.append(f"e:{drop_id}")
         return moved
 
     def discard_entity(self, entity_id: int) -> int:
         """Delete an entity and everything hanging off it. Returns rows of knowledge removed."""
+        orphaned: list[str] = []
         with self._connect() as conn:
-            kids = [f"k:{r['id']}" for r in conn.execute(
-                "SELECT id FROM knowledge WHERE entity_id=?", (entity_id,))]
-            conn.execute("DELETE FROM knowledge WHERE entity_id=?", (entity_id,))
-            conn.execute("DELETE FROM entities WHERE id=?", (entity_id,))
-        vectors.remove(kids + [f"e:{entity_id}"])
+            conn.execute("BEGIN IMMEDIATE")
+            removed = self._discard_entity(conn, entity_id, orphaned)
+        self._update_review_vectors([], orphaned)
+        return removed
+
+    def _discard_entity(self, conn: sqlite3.Connection, entity_id: int,
+                        orphaned: list[str]) -> int:
+        kids = [f"k:{row['id']}" for row in conn.execute(
+            "SELECT id FROM knowledge WHERE entity_id=?", (entity_id,))]
+        conn.execute("DELETE FROM entities WHERE id=?", (entity_id,))
+        orphaned.extend(kids + [f"e:{entity_id}"])
         return len(kids)
 
-    def _commit_knowledge(self, c: dict[str, Any], status: str) -> int:
-        eid = self.upsert_entity(c.get("entity_type", "concept"), c["entity"],
-                                 source=c.get("source"))
-        return self.add_knowledge(eid, c.get("key", "note"), c["value"],
-                                  kind=c.get("kind", "observation"),
-                                  confidence=float(c.get("confidence", 1.0)),
-                                  status=status, source=c.get("source"))
+    def _commit_knowledge(self, candidate: dict[str, Any], status: str) -> int:
+        embeddings: list[tuple[str, str]] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            kid = self._persist_knowledge(conn, candidate, status, embeddings)
+        self._update_review_vectors(embeddings, [])
+        return kid
+
+    def _persist_knowledge(self, conn: sqlite3.Connection, candidate: dict[str, Any],
+                           status: str, embeddings: list[tuple[str, str]]) -> int:
+        for key in ("entity", "value"):
+            if not isinstance(candidate.get(key), str) or not candidate[key].strip():
+                raise ValueError(f"knowledge requires a nonempty {key}")
+        kind = candidate.get("kind", "observation")
+        if kind not in ("fact", "observation", "idea"):
+            raise ValueError("invalid knowledge kind")
+        confidence = float(candidate.get("confidence", 1.0))
+        if not math.isfinite(confidence) or not 0 <= confidence <= 1:
+            raise ValueError("confidence must be between zero and one")
+        name, entity_type = candidate["entity"], candidate.get("entity_type", "concept")
+        canonical = f"{entity_type}:{name}".lower()
+        source = candidate.get("source")
+        row = conn.execute("SELECT id FROM entities WHERE canonical_key=?", (canonical,)).fetchone()
+        if row:
+            eid = row["id"]
+            conn.execute("UPDATE entities SET updated_at=datetime('now') WHERE id=?", (eid,))
+        else:
+            eid = conn.execute("INSERT INTO entities(type,name,canonical_key,source) VALUES(?,?,?,?)",
+                               (entity_type, name, canonical, source)).lastrowid
+            embeddings.append((f"e:{eid}", name))
+        key, value = candidate.get("key", "note"), candidate["value"]
+        row = conn.execute("SELECT id FROM knowledge WHERE entity_id=? AND key=? AND value=?",
+                           (eid, key, value)).fetchone()
+        if row:
+            kid = row["id"]
+            conn.execute("UPDATE knowledge SET kind=?,confidence=?,status=?,source=? WHERE id=?",
+                         (kind, confidence, status, source, kid))
+        else:
+            kid = conn.execute("INSERT INTO knowledge(entity_id,key,value,kind,confidence,status,source) "
+                               "VALUES(?,?,?,?,?,?,?)",
+                               (eid, key, value, kind, confidence, status, source)).lastrowid
+        if status == "accepted":
+            embeddings.append((f"k:{kid}", value))
+        return kid
+
+    @staticmethod
+    def _update_review_vectors(embeddings: list[tuple[str, str]], orphaned: list[str]) -> None:
+        try:
+            if orphaned:
+                vectors.remove(orphaned)
+            for ref, text in embeddings:
+                vectors.add(ref, text)
+        except Exception:
+            log.warning("Review committed; optional vector indexing needs reconciliation")
 
     # -- recall: the pipeline's context-assembly step ----------------------
     def recall(self, query: str, limit: int = 10) -> list[dict[str, Any]]:

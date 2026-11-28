@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { readJSONResponse, resolveInboxAction } from "./inbox-actions";
 
 // ---- types -------------------------------------------------------------
 /** One button on an inbox card. The label names the outcome, not the mechanism. */
@@ -43,6 +44,7 @@ export interface InboxItem {
   /** What accepting will actually do — always shown before the buttons. */
   effect?: string;
   body?: string;
+  action_url?: string;
   actions?: InboxAction[];
   answerable?: boolean;
   // world_model
@@ -417,15 +419,6 @@ async function getJSON<T>(url: string): Promise<T> {
   return r.json() as Promise<T>;
 }
 
-async function postForm(url: string, body: Record<string, string>): Promise<void> {
-  const r = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) throw new Error(`${url} -> ${r.status}`);
-}
-
 /** Send JSON and surface the server's own message on failure — it's written for the user. */
 async function sendJSON<T>(url: string, method: "POST" | "PATCH", body?: unknown): Promise<T> {
   const r = await fetch(url, {
@@ -433,12 +426,7 @@ async function sendJSON<T>(url: string, method: "POST" | "PATCH", body?: unknown
     headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = await r.json().catch(() => null);
-  if (!r.ok || (data && typeof data === "object" && "error" in data)) {
-    const msg = data && typeof data === "object" && "error" in data ? String(data.error) : null;
-    throw new Error(msg || `${url} -> ${r.status}`);
-  }
-  return data as T;
+  return readJSONResponse<T>(r);
 }
 
 // ---- queries -----------------------------------------------------------
@@ -483,36 +471,14 @@ export const useWidgets = () =>
 export function useResolveInbox() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (v: { item: InboxItem; action: string }) => {
-      const { item, action } = v;
-      if (item.origin === "curator_question") {
-        await postForm(`/plugins/curator/questions/${item.id}`, { answer: action });
-      } else if (item.origin === "curator_memory") {
-        await postForm(`/plugins/curator/memory-prompts/${item.id}`, { answer: action });
-      } else if (item.origin === "curator") {
-        // curator proposals use apply|reject
-        const a = action === "accept" ? "apply" : action === "reject" ? "reject" : action;
-        await postForm(`/plugins/curator/proposals/${item.id}`, { action: a });
-      } else if (item.origin === "herald") {
-        // a held message: send|cancel. Nothing leaves the machine until this call.
-        const a = action === "accept" ? "send" : action === "reject" ? "cancel" : action;
-        await postForm(`/plugins/herald/outbox/${item.id}`, { action: a });
-      } else if (item.origin === "maintainer") {
-        // a brief: approve|reject. Approving only queues the work for the host runner —
-        // the pull request it opens is still yours to merge or close.
-        await postForm(`/plugins/maintainer/tasks/${item.id}`, { action });
-      } else if (item.origin === "treasurer") {
-        await postForm(`/plugins/finance/insights/${item.id}`, { action });
-      } else {
-        await postForm(`/reviews/${item.id}`, { action });
-      }
-    },
+    mutationFn: (v: { item: InboxItem; action: string }) => resolveInboxAction(v.item, v.action),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["inbox"] });
       qc.invalidateQueries({ queryKey: ["agents"] });
       // prefix match: whichever agent owned the item gets its page refreshed
       qc.invalidateQueries({ queryKey: ["agent"] });
       qc.invalidateQueries({ queryKey: ["vitals"] });
+      qc.invalidateQueries({ queryKey: ["maintainer-tasks"] });
     },
   });
 }

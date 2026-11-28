@@ -86,6 +86,11 @@ redesign. Project facts never silently modify the World Model. See [version poli
 
 ## 4. World Model data model (SQLite)
 
+Inbox decisions and their SQL effects commit atomically; optional vector indexing follows
+the commit. The SPA dispatches each plugin's actions to its own handler and surfaces both
+HTTP and JSON-level failures. See [Inbox decisions](INBOX_DECISIONS.md) for contracts and
+the native Curator backup-ownership repair.
+
 The knowledge lifecycle made concrete. Entity and relationship *types* are extensible by plugins.
 
 | Table | Purpose |

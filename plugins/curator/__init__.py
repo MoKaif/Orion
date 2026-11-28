@@ -15,7 +15,7 @@ the existing backlog is worked down over a few nights. Everything wires through
 """
 from html import escape
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from orion.core import plugin_sdk as orion
@@ -235,7 +235,10 @@ async def list_proposals(status: str = "pending", kind: str | None = None):
 @router.post("/proposals/{pid}")
 async def resolve_proposal(pid: int, body: ProposalAction):
     from . import engine
-    return engine.resolve(pid, body.action)
+    result = engine.resolve(pid, body.action)
+    if not result.get("ok"):
+        raise HTTPException(409, result.get("reason", "Proposal could not be applied"))
+    return result
 
 
 @router.get("/entities")

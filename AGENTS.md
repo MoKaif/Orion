@@ -25,6 +25,13 @@ architecture source of truth. Read `docs/VERSIONING.md` before preparing a relea
 - SPA changes: run `pnpm build` in `interfaces/spa`.
 - The served SPA bundle is generated and gitignored; source lives under `interfaces/spa/src`.
 
+## Inbox decisions
+
+Use each source's JSON handler; unknown plugin items must never fall through to World Model
+review IDs. Treat JSON `ok: false`/`error` as failures even with HTTP 200. World Model decisions
+and their SQL effects must commit together; retries must not duplicate effects. See
+`docs/INBOX_DECISIONS.md`. Run `pnpm test` for inbox routing/response changes.
+
 ## Maintainer
 
 Read `docs/maintainer-v2/DESIGN.md` and `ROADMAP.md` before changing Maintainer. The native
@@ -49,3 +56,5 @@ Curator proposals are review-gated. Applying grammar or backlink edits requires 
 hash and creates a timestamped backup first. Grammar changes must preserve YAML frontmatter,
 wikilinks, Markdown links, tags, URLs, code, headings, list structure, and line layout exactly.
 Generated entity hub notes are structured metadata and are not grammar-editable.
+Native `data/curator_backups` must be writable by Orion's service user; preserve old backups
+when repairing container-era ownership. Never skip the backup to make an approval succeed.

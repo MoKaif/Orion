@@ -250,6 +250,8 @@ def counts() -> dict[str, int]:
 
 def resolve(pid: int, action: str) -> dict[str, Any]:
     """Apply or reject a proposal of any kind (grammar · backlink · entity_note)."""
+    if action not in {"apply", "reject"}:
+        return {"ok": False, "reason": "action must be apply or reject"}
     c = store.conn()
     row = c.execute("SELECT * FROM proposals WHERE id=? AND status='pending'", (pid,)).fetchone()
     if row is None:

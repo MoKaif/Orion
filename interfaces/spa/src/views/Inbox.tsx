@@ -53,20 +53,25 @@ function DuplicateCard({ plan }: { plan: DuplicatePlan }) {
 }
 
 /** Free-text reply, for questions that aren't a yes/no. */
-function AnswerBox({ item, onSend }: { item: InboxItem; onSend: (a: string) => void }) {
+function AnswerBox({ item, pending, onSend }: { item: InboxItem; pending: boolean;
+  onSend: (a: string) => Promise<unknown> }) {
   const [text, setText] = useState("");
   return (
     <form
       className="answer"
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault();
-        if (text.trim()) onSend(item.origin === "curator_memory" ? text : text.trim());
-        setText("");
+        if (!text.trim() || pending) return;
+        try {
+          await onSend(item.origin === "curator_memory" ? text : text.trim());
+          setText("");
+        } catch { /* Keep the answer; the card displays the mutation's error. */ }
       }}
     >
       <textarea
         className="answer-input"
         value={text}
+        disabled={pending}
         rows={item.origin === "curator_memory" ? 5 : 2}
         placeholder={item.origin === "curator_memory"
           ? "Write it as you remember it. Curator will preserve these exact words…"
@@ -74,7 +79,7 @@ function AnswerBox({ item, onSend }: { item: InboxItem; onSend: (a: string) => v
         aria-label={`Answer: ${item.title}`}
         onChange={(e) => setText(e.target.value)}
       />
-      <button className="btn btn-sm" type="submit" disabled={!text.trim()}>
+      <button className="btn btn-sm" type="submit" disabled={pending || !text.trim()}>
         Send
       </button>
     </form>
@@ -180,7 +185,8 @@ function Card({ item }: { item: InboxItem }) {
       )}
 
       <Actions item={item} pending={resolve.isPending} onAct={act} />
-      {isQuestion && <AnswerBox item={item} onSend={act} />}
+      {isQuestion && <AnswerBox item={item} pending={resolve.isPending}
+        onSend={action => resolve.mutateAsync({ item, action })} />}
       {resolve.isError && (
         <p className="item-error">
           {resolve.error instanceof Error ? resolve.error.message : "That didn't go through."}
@@ -191,7 +197,7 @@ function Card({ item }: { item: InboxItem }) {
 }
 
 export default function Inbox() {
-  const { data, isLoading } = useInbox();
+  const { data, isLoading, isError, refetch } = useInbox();
   const [filter, setFilter] = useState<Filter>("all");
 
   const items = useMemo(() => (data ?? []).filter(MATCH[filter]), [data, filter]);
@@ -249,6 +255,11 @@ export default function Inbox() {
 
       {isLoading ? (
         <Loading label="Reading the inbox…" />
+      ) : isError ? (
+        <div className="empty-state" role="alert">
+          <p>The inbox could not be loaded.</p>
+          <button className="btn" onClick={() => void refetch()}>Retry</button>
+        </div>
       ) : groups.length === 0 ? (
         <div className="empty-state">
           <span className="empty-glyph">◈</span>

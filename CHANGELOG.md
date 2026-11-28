@@ -12,6 +12,16 @@ it is served at `/health` and shown in the web UI. Releases are cut with
 
 ## [Unreleased] — 2026-11-28
 
+Repair inbox acceptance and native Curator backups
+
+### Changed
+- Preserve Docker-era Curator backups while restoring a writable native backup tree; add isolated API and browser-decision regression coverage.
+
+### Fixed
+- Route Model Scout and Chronos decisions to their own handlers, surface failed actions, retain failed answer text, and commit World Model approvals and effects atomically with safe retries.
+
+## [Unreleased] — 2026-11-28
+
 Place the Maintainer workspace inside its agent page
 
 ### Fixed
