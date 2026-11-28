@@ -11,7 +11,8 @@ import logging
 import math
 import re
 import sqlite3
-from pathlib import Path
+import stat
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from orion.core.config import config
@@ -52,6 +53,11 @@ class WorldModel:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(review_inbox)")}
+            for name in ("dedupe_key", "resolution_reason", "resolved_at"):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE review_inbox ADD COLUMN {name} TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_review_dedupe ON review_inbox(item_type,dedupe_key,status)")
 
     # -- entities ----------------------------------------------------------
     def upsert_entity(self, type: str, name: str, canonical_key: str | None = None,
@@ -208,13 +214,72 @@ class WorldModel:
         rid = self.propose("knowledge", candidate, conf)
         return {"outcome": "queued", "review_id": rid, "confidence": conf}
 
-    def propose(self, item_type: str, payload: dict[str, Any], confidence: float) -> int:
+    @staticmethod
+    def _duplicate_review_key(payload: dict[str, Any]) -> str | None:
+        try:
+            ids = sorted({int(value) for value in payload.get("entity_ids", [])})
+        except (TypeError, ValueError):
+            return None
+        return "duplicate:" + ":".join(map(str, ids)) if ids else None
+
+    def propose(self, item_type: str, payload: dict[str, Any], confidence: float) -> int | None:
+        key = self._duplicate_review_key(payload) if item_type == "duplicate" else None
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if key and conn.execute(
+                "SELECT 1 FROM review_inbox WHERE item_type='duplicate' AND dedupe_key=? "
+                "AND (status='pending' OR resolution_reason IS NULL "
+                "OR resolution_reason IN ('user_accepted','user_rejected')) LIMIT 1", (key,)).fetchone():
+                return None
             cur = conn.execute(
-                "INSERT INTO review_inbox (item_type,payload,confidence) VALUES (?,?,?)",
-                (item_type, json.dumps(payload), confidence),
+                "INSERT INTO review_inbox (item_type,payload,confidence,dedupe_key) VALUES (?,?,?,?)",
+                (item_type, json.dumps(payload), confidence, key),
             )
             return cur.lastrowid
+
+    def reconcile_duplicate_reviews(self, vault_root: Path | None = None) -> dict[str, int]:
+        """Quiet repeated findings, respecting past choices without changing entity knowledge."""
+        counts = {"closed": 0, "previously_reviewed": 0, "superseded": 0, "excluded_source": 0}
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            groups: dict[str, list[sqlite3.Row]] = {}
+            for row in conn.execute("SELECT * FROM review_inbox WHERE item_type='duplicate' ORDER BY id"):
+                try:
+                    payload = json.loads(row["payload"])
+                    key = self._duplicate_review_key(payload)
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                if not key:
+                    continue
+                conn.execute("UPDATE review_inbox SET dedupe_key=? WHERE id=?", (key, row["id"]))
+                groups.setdefault(key, []).append(row)
+            for rows in groups.values():
+                handled = any(row["status"] != "pending" and row["resolution_reason"] in
+                              (None, "user_accepted", "user_rejected") for row in rows)
+                pending = [row for row in rows if row["status"] == "pending"]
+                kept = False
+                for row in pending:
+                    payload = json.loads(row["payload"])
+                    ids = {int(value) for value in payload.get("entity_ids", [])}
+                    excluded = False
+                    for entity_id in ids:
+                        entity = conn.execute("SELECT * FROM entities WHERE id=?", (entity_id,)).fetchone()
+                        if entity and not self._is_duplicate_candidate(dict(entity), vault_root):
+                            excluded = True
+                            break
+                    reason = "previously_reviewed_duplicate" if handled else \
+                        "excluded_note_source" if excluded else "superseded_duplicate" if kept else None
+                    if reason is None:
+                        kept = True
+                        continue
+                    conn.execute("UPDATE review_inbox SET status='rejected',resolution_reason=?,"
+                                 "resolved_at=datetime('now') WHERE id=? AND status='pending'", (reason, row["id"]))
+                    counts["closed"] += 1
+                    counts["previously_reviewed" if handled else "excluded_source" if excluded else "superseded"] += 1
+            if counts["closed"]:
+                conn.execute("INSERT INTO events(type,payload) VALUES('duplicate_reviews_reconciled',?)",
+                             (json.dumps(counts),))
+        return counts
 
     def pending_reviews(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -261,8 +326,14 @@ class WorldModel:
                     effect = self._apply_duplicate_plan(conn, payload, orphaned)
                 elif item_type != "discovery":
                     raise ValueError(f"unsupported review type: {item_type}")
-            conn.execute("UPDATE review_inbox SET status=?, payload=? WHERE id=?",
-                         (new_status, json.dumps(payload), review_id))
+            key = self._duplicate_review_key(payload) if item_type == "duplicate" else None
+            conn.execute("UPDATE review_inbox SET status=?,payload=?,dedupe_key=?,resolution_reason=?,"
+                         "resolved_at=datetime('now') WHERE id=?",
+                         (new_status, json.dumps(payload), key, f"user_{new_status}", review_id))
+            if key:
+                conn.execute("UPDATE review_inbox SET status='rejected',resolution_reason='previously_reviewed_duplicate',"
+                             "resolved_at=datetime('now') WHERE item_type='duplicate' AND dedupe_key=? "
+                             "AND status='pending' AND id!=?", (key, review_id))
         # Embeddings are optional derived state; never hold the write transaction during inference.
         self._update_review_vectors(embeddings, orphaned)
         out: dict[str, Any] = {"outcome": new_status, "review_id": review_id}
@@ -272,7 +343,45 @@ class WorldModel:
 
     # -- duplicates: say what will happen, then do exactly that ------------
     #: Vault paths whose notes are deleted or machine-owned — a copy indexed from here is stale.
-    _STALE_DIRS = (".trash/", ".obsidian/")
+    _STALE_DIRS = {".trash", ".obsidian", ".git"}
+
+    @classmethod
+    def _is_inactive_note(cls, entity: dict[str, Any]) -> bool:
+        if entity.get("type") != "note":
+            return False
+        for value in (entity.get("source"), entity.get("canonical_key")):
+            path = str(value or "").replace("\\", "/").lower()
+            if path.startswith("note:"):
+                path = path[5:]
+            if any(part in cls._STALE_DIRS for part in path.split("/")[:-1]):
+                return True
+        return False
+
+    @classmethod
+    def _is_duplicate_candidate(cls, entity: dict[str, Any], vault_root: Path | None = None) -> bool:
+        if cls._is_inactive_note(entity):
+            return False
+        source = entity.get("source")
+        if (vault_root is None or entity.get("type") != "note" or not source
+                or not str(entity.get("canonical_key") or "").startswith("note:")):
+            return True
+        if PureWindowsPath(str(source)).drive:
+            return True
+        # Only judge a file-backed vault note when the caller has verified the vault exists.
+        # Unrelated external sources and unresolved paths remain unknown, not deleted.
+        try:
+            root = vault_root.resolve()
+            path = Path(str(source).replace("\\", "/"))
+            if not path.suffix:
+                return True
+            path = (path if path.is_absolute() else root / path).resolve()
+            if root not in path.parents:
+                return True
+            return stat.S_ISREG(path.stat().st_mode)
+        except FileNotFoundError:
+            return False
+        except (OSError, RuntimeError):
+            return True
 
     def duplicate_plan(self, payload: dict[str, Any]) -> dict[str, Any]:
         """What accepting a duplicate notice would do, in enough detail to render on the card.
@@ -325,9 +434,8 @@ class WorldModel:
         n = conn.execute("SELECT COUNT(*) c FROM knowledge WHERE entity_id=?",
                          (entity_id,)).fetchone()["c"]
         side = dict(row)
-        path = (side.get("source") or side.get("canonical_key") or "").lower()
         side["knowledge"] = n
-        side["stale"] = any(d in path for d in self._STALE_DIRS)
+        side["stale"] = self._is_inactive_note(side)
         return side
 
     def apply_duplicate_plan(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -634,10 +742,14 @@ class WorldModel:
         return {r["type"]: r["c"] for r in rows}
 
     def entity_index(self) -> list[dict[str, Any]]:
-        """(id, type, name) for every entity — for duplicate detection."""
+        """Identity and source metadata for every indexed entity."""
         with self._connect() as conn:
-            rows = conn.execute("SELECT id, type, name FROM entities").fetchall()
+            rows = conn.execute("SELECT id,type,name,source,canonical_key FROM entities").fetchall()
         return [dict(r) for r in rows]
+
+    def duplicate_candidates(self, vault_root: Path | None = None) -> list[dict[str, Any]]:
+        """Exclude trash/system sources and confirmed-missing vault files without deleting history."""
+        return [entity for entity in self.entity_index() if self._is_duplicate_candidate(entity, vault_root)]
 
     def recent_messages(self, limit: int = 30) -> list[dict[str, Any]]:
         with self._connect() as conn:

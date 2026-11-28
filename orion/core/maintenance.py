@@ -9,11 +9,19 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from pathlib import Path
 
+from orion.core.config import config
 from orion.core.world_model import world_model
 from orion.core.world_model.extract import extract_candidates
 
 log = logging.getLogger("orion.maintenance")
+
+
+def _duplicate_vault_root() -> Path | None:
+    raw = config.section("settings").get("vault", {}).get("path")
+    path = Path(raw).expanduser() if raw else None
+    return path.resolve() if path and path.is_dir() else None
 
 
 async def consolidate() -> dict:
@@ -22,16 +30,18 @@ async def consolidate() -> dict:
     Everything found is proposed to the Review Inbox for Accept/Edit/Reject.
     """
     proposed = 0
+    vault_root = _duplicate_vault_root()
+    review_cleanup = world_model.reconcile_duplicate_reviews(vault_root)
 
     # 1. duplicate detection (deterministic): same type + case-insensitive same name.
     groups: dict[tuple[str, str], list[int]] = defaultdict(list)
-    for e in world_model.entity_index():
+    for e in world_model.duplicate_candidates(vault_root):
         groups[(e["type"], e["name"].strip().lower())].append(e["id"])
     for (etype, name), ids in groups.items():
         if len(ids) > 1:
-            world_model.propose("duplicate",
-                                {"entity_type": etype, "name": name, "entity_ids": ids}, 0.9)
-            proposed += 1
+            if world_model.propose("duplicate",
+                                   {"entity_type": etype, "name": name, "entity_ids": ids}, 0.9) is not None:
+                proposed += 1
 
     # 2. inferred knowledge from recent conversation (LLM-assisted; skipped if unavailable).
     msgs = world_model.recent_messages(limit=30)
@@ -44,7 +54,7 @@ async def consolidate() -> dict:
 
     world_model.add_event("consolidated", {"proposed": proposed})
     log.info("consolidation proposed %d review item(s)", proposed)
-    return {"proposed": proposed}
+    return {"proposed": proposed, "duplicate_review_cleanup": review_cleanup}
 
 
 async def weekly_briefing() -> dict:

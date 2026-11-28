@@ -67,6 +67,9 @@ CREATE TABLE IF NOT EXISTS review_inbox (
     payload    TEXT NOT NULL,               -- JSON describing the proposed change
     confidence REAL,
     status     TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','rejected')),
+    dedupe_key TEXT,
+    resolution_reason TEXT,
+    resolved_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

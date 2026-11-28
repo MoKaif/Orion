@@ -31,6 +31,8 @@ Use each source's JSON handler; unknown plugin items must never fall through to 
 review IDs. Treat JSON `ok: false`/`error` as failures even with HTTP 200. World Model decisions
 and their SQL effects must commit together; retries must not duplicate effects. See
 `docs/INBOX_DECISIONS.md`. Run `pnpm test` for inbox routing/response changes.
+Duplicate findings must respect earlier decisions and existing pending groups. Quiet redundant
+cards with an auditable reason; exclude trash/obsolete paths without deleting indexed history.
 
 ## Maintainer
 

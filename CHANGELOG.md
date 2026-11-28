@@ -12,6 +12,16 @@ it is served at `/health` and shown in the web UI. Releases are cut with
 
 ## [Unreleased] — 2026-11-28
 
+Stop repeated duplicate-note reviews
+
+### Changed
+- Reconcile redundant review cards with explicit closure reasons while preserving indexed knowledge, decision history and vault files.
+
+### Fixed
+- Deduplicate nightly findings, honor previous Keep both decisions, and exclude legacy trash/system entries and confirmed-missing vault paths from duplicate candidates.
+
+## [Unreleased] — 2026-11-28
+
 Repair inbox acceptance and native Curator backups
 
 ### Changed

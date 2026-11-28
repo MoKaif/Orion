@@ -46,3 +46,28 @@ duplicate merge/discard, rollback after a failed status write, concurrent/repeat
 edited payloads, Curator backup success/failure, and Model Scout/Chronos acceptance through
 their real handlers. Live checks inspect pending items without accepting them. Maintainer
 implementation approval stays intentionally paused; inbox correctness must not bypass it.
+
+## Repeated duplicate-note findings
+
+The nightly Conductor previously proposed identical entity groups every night, ignoring both
+pending cards and previous "Keep both" decisions. On 2026-11-28, ten pending cards represented
+only three previously rejected groups. Seven legacy trash entries also remained in the index;
+two current pairs included a moved note's obsolete indexed path.
+
+Duplicate proposals now have a normalized entity-ID key. An immediate transaction suppresses
+another pending or already-reviewed group, including reordered IDs. New group membership can
+produce a new finding. Reconciliation backfills old keys, collapses pending copies and respects
+historical decisions. Automatically closed cards retain their payload/history and carry an
+explicit `resolution_reason` and timestamp; they are not represented as accepted merges.
+Ordinary review resolution still requires the owner's decision.
+
+Legacy `.trash`, `.obsidian` and `.git` note entries are excluded from duplicate candidates,
+including Windows path separators and case variants. When the configured vault is available,
+confirmed-missing file-backed notes are excluded too. Unknown/external sources and filesystem
+access errors are not treated as confirmed deletion. This changes which findings are proposed;
+it does not delete indexed knowledge or alter vault files. Fresh vault ingestion already skips
+hidden/trash folders. The nightly job runs reconciliation before proposing new duplicate groups.
+
+Additional verification: `tests/test_duplicate_reviews.py` covers repeated scans, remembered
+rejections, concurrent proposals, legacy queue reconciliation, new membership, trash/moved
+paths and schema upgrades that preserve pending decisions.
